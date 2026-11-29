@@ -52,6 +52,7 @@ REPAIR_OFFSET = 5000
 SELECT_ID = 9000
 FINAL_SELECT_ID = 9800
 TEXT_READ_ID = 9985  # the text read-out before the drafts
+TEXT_CHECK_ID = 9984  # a second, independent text read; only items both reads agree on are passed on
 CHECK_ID = 9950
 CRITIQUE_ID = 9400
 COUNT_CRITIQUE_ID = 9460  # soft objects: a second draft critique that also checks counts; its notes take the ids after it
@@ -1078,17 +1079,27 @@ class Pipeline:
     def read_text(self, pool: ThreadPoolExecutor) -> str:
         """Text read-out: one Sol call that transcribes the photo's visible text; the block appended to the module-writing
         system text, or "" when there is none or the reply cannot be read."""
-        call = Call(TEXT_READ_ID, SOL, prompts.TR_SYSTEM, [{"type": "input_text", "text": prompts.TR_USER}, self.target, *self.closeup],
-                    "high", 16384, text=prompts.tr_schema())
+        content = [{"type": "input_text", "text": prompts.TR_USER}, self.target, *self.closeup]
+        call = Call(TEXT_READ_ID, SOL, prompts.TR_SYSTEM, content, "high", 16384, text=prompts.tr_schema())
         try:
             reply = self.run_stage(pool, [call])[0]
             items = json.loads(reply.output_text)["texts"] if reply is not None else []
         except (ValueError, TypeError, KeyError, AttributeError):
             return ""
+        agreed = None  # no second read (nothing legible, or the read failed): the first read is kept as is
+        if any(readable(item.get("text", "")) for item in items[:12]):
+            check = Call(TEXT_CHECK_ID, SOL, prompts.TR_SYSTEM, content, "max", 16384, text=prompts.tr_schema())
+            try:
+                second = self.run_stage(pool, [check])[0]
+                agreed = {text_key(c.get("text", "")) for c in json.loads(second.output_text)["texts"]} if second is not None else None
+            except (ValueError, TypeError, KeyError, AttributeError):
+                agreed = None
         lines = []
         for item in items[:12]:
             text = str(item.get("text", "")).strip()
-            if text and "illegible" not in text.lower() and not (text.startswith("[") and text.endswith("]")):
+            if agreed is not None and text_key(text) not in agreed:
+                continue  # the two reads differ: leave this text to the module writer's own reading of the photo
+            if readable(text):
                 lines.append(f'- "{text}" on {item.get("where", "")}; colour: {item.get("colour", "")}; style: '
                              f'{item.get("style", "")}; size: {item.get("size", "")}')
         if not lines:
@@ -1252,6 +1263,17 @@ MODULE_GROWTH = 1.15
 MODULE_CHARS_PER_TOKEN = 2.85
 PATCH_FLOOR = 0.4
 PATCH_PRIOR = 0.6
+
+
+def readable(text: object) -> bool:
+    """A read text the block would pass on (the shipped filter: not empty, not marked illegible, not a [bracketed] note)."""
+    text = str(text).strip()
+    return bool(text) and "illegible" not in text.lower() and not (text.startswith("[") and text.endswith("]"))
+
+
+def text_key(text: object) -> str:
+    """Case- and spacing-insensitive form of a read text, for comparing two reads."""
+    return "".join(str(text).split()).casefold()
 
 
 def judge_shots(front: bytes) -> list[bytes]:
