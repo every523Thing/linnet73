@@ -20,7 +20,6 @@ from openai.types.responses import Response, ResponseInputParam
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from witness_client import ExchangePending, RenderOptions, RenderRejected, RenderUnavailable, WitnessError
 
-from . import match as photo_match
 from . import patch, prompts
 from .powfix import fix_unary_pow
 from .budget import CREDIT_LIMIT, PRICING, SAFETY, Budget, worst_case
@@ -55,14 +54,7 @@ TEXT_READ_ID = 9985  # the text read-out before the drafts
 TEXT_CHECK_ID = 9984  # a second, independent text read; only items both reads agree on are passed on
 CHECK_ID = 9950
 CRITIQUE_ID = 9400
-# soft and organic objects (upholstery, fabric, fur, foliage, fruit, cream): many such words in the draft critique mark the prompt
-SOFT_WORDS = re.compile(r"\b(upholster\w*|velvet\w*|fabric\w*|cushion\w*|tuft\w*|leather\w*|pillow\w*|plush\w*|fur\b|furry|fuzz\w*|fluff\w*"
-                        r"|bristle\w*|fleece|felt\b|wool\w*|knit\w*|leaf|leaves|foliage|rosette|petal\w*|succulent\w*|stem\b|soil\b"
-                        r"|berr(?:y|ies)|strawberr\w*|blueberr\w*|fruit\w*|cream\w*|frosting|mousse|cake|sponge\w*)")
-SOFT_MIN = 20
 JUDGE_DRAW = 0.7
-GATE_MATCH_W = 1.0  # weight of the pixel photo-match lift in the gate (penalty points per match unit)
-GATE_T = 0.0  # with a photo-match, the child stays if gap + GATE_MATCH_W * lift >= -GATE_T
 CHECK_SEVERITY = 5
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
@@ -520,7 +512,6 @@ class Candidate:
     fixes: list[str] = field(default_factory=list)
     notes: str = ""
     shots: list[bytes] = field(default_factory=list)
-    gate_match: float | None = None  # pixel photo-match of the four judge views
 
 
 @dataclass
@@ -557,7 +548,6 @@ class StagePlan:
     merge_others: int = 2
     merge_rounds: int = 1
     render_cap: int = 0
-    merge_stack: bool = False  # the draft merge in two draws and a merge of the two (merged_stack)
 
 
 @dataclass
@@ -617,29 +607,6 @@ def normalize(source: str, wrapper: str = WRAPPER) -> str:
     return inner + "\n" + wrapper
 
 
-
-def debiased_pick(base: str, first: str, rreply: Any, rmap: dict[str, str], notes: dict[str, dict]) -> str:
-    """Debiased critique: combine the original critique's pick (base, in original labels; 'first' = the label shown first there) with the
-    reversed-order critique's pick (rreply; its labels map to original labels through rmap). Agreement keeps the pick. A
-    split is broken by content: the candidate with more strengths over both critiques; then the one that was not shown
-    first in the critique that picked it; then the original pick. Any failure of the reversed reply keeps the original."""
-    try:
-        rcrit = json.loads(rreply.output_text) if rreply is not None else None
-        rbase = rmap.get(rcrit["base"]) if isinstance(rcrit, dict) else None
-        rnotes = {rmap[e["label"]]: e for e in rcrit["candidates"] if e.get("label") in rmap}
-    except (ValueError, TypeError, KeyError, AttributeError):
-        return base
-    if rbase is None or rbase == base:
-        return base
-    count = lambda label: len(notes.get(label, {}).get("strengths", [])) + len(rnotes.get(label, {}).get("strengths", []))
-    if count(rbase) != count(base):
-        return rbase if count(rbase) > count(base) else base
-    rfirst = next((orig for shown, orig in rmap.items() if shown == "A"), None)
-    base_was_first, rbase_was_first = base == first, rbase == rfirst
-    if base_was_first and not rbase_was_first:
-        return rbase
-    return base
-
 class Pipeline:
     def __init__(self, image: bytes, seed: int, calls: ModelCalls, renderer: Renderer) -> None:
         self.image = image
@@ -650,10 +617,6 @@ class Pipeline:
         self.renderer = PatientRenderer(renderer)
         self.budget = Budget()
         self.target = {"type": "input_image", "image_url": png_data_url(image), "detail": "high"}
-        try:
-            self._gate_photo = photo_match.photo_appearance(image)  # the photo's appearance, for the gate only (no calls)
-        except Exception:
-            self._gate_photo = None
         self.digest = hashlib.sha256(image).hexdigest()
         self.best_so_far: str | None = None
         self.wrapper = WRAPPER
@@ -663,7 +626,6 @@ class Pipeline:
         self.patch_ratios: list[float] = []
         self.end_reserve = 0.0
         self.gate_notes = ""
-        self.soft = False
         self.plan = StagePlan(drafts=(), steps=())
         self.salt = 0
 
@@ -710,31 +672,14 @@ class Pipeline:
             content += [{"type": "input_text", "text": f"CANDIDATE {label} FRONT VIEWS:"}, image(draft.front),
                         {"type": "input_text", "text": f"CANDIDATE {label} GRID:"}, image(draft.sides)]
         content.append({"type": "input_text", "text": prompts.CRITIQUE_USER})
-        # Debiased critique: the same critique with the candidates shown in reversed order (labels follow the shown order), to cancel the
-        # critique's first-position bias; asked in parallel, request id CRITIQUE_ID + 6 + offset
-        rlabels = list(labels)
-        rmap = dict(zip(rlabels, reversed(labels)))  # reversed-run label -> original label
-        rcontent: list[dict[str, Any]] = [{"type": "input_text", "text": "TARGET:"}, self.target, *self.closeup]
-        for rl in rlabels:
-            draft = by[rmap[rl]]
-            rcontent += [{"type": "input_text", "text": f"CANDIDATE {rl} FRONT VIEWS:"}, image(draft.front),
-                         {"type": "input_text", "text": f"CANDIDATE {rl} GRID:"}, image(draft.sides)]
-        rcontent.append({"type": "input_text", "text": prompts.CRITIQUE_USER})
-        reply, rreply = self.run_stage(pool, [
-            Call(CRITIQUE_ID + offset, SOL, prompts.CRITIQUE_SYSTEM, content, "high", 16384, text=prompts.critique_schema(labels)),
-            Call(CRITIQUE_ID + 6 + offset, SOL, prompts.CRITIQUE_SYSTEM, rcontent, "high", 16384, text=prompts.critique_schema(rlabels))])
+        reply = self.run_stage(pool, [Call(CRITIQUE_ID + offset, SOL, prompts.CRITIQUE_SYSTEM, content, "high", 16384,
+                                           text=prompts.critique_schema(labels))])[0]
         try:
             critique = json.loads(reply.output_text) if reply is not None else None
             notes = {entry["label"]: entry for entry in critique["candidates"] if entry.get("label") in by}
             base = critique["base"] if critique.get("base") in by else labels[drafts.index(picked)]
         except (ValueError, TypeError, KeyError, AttributeError):
-            return self.drafts_kept(pool, drafts, self.plan)[0] if self.plan.draft_keep == 1 else picked
-        base = debiased_pick(base, labels[0], rreply, rmap, notes)
-        if not offset:
-            try:
-                self.soft = len(SOFT_WORDS.findall(reply.output_text.lower())) >= SOFT_MIN
-            except Exception:  # noqa: BLE001  the count reads the reply only; on any failure the history stays on
-                self.soft = False
+            return picked
         others = sorted((label for label in labels if label != base),
                         key=lambda label: -len(notes.get(label, {}).get("strengths", [])))[:self.plan.merge_others]
         notes.update(self.draft_notes_each(pool, by, [base, *others], offset))
@@ -753,59 +698,8 @@ class Pipeline:
                       {"type": "input_text", "text": f"{role} MODULE (candidate {label}) GRID:"}, image(by[label].sides)]
         call = Call(CRITIQUE_ID + 10 + offset, model, self.instructions,
                     [{"type": "input_text", "text": text}, self.target, *self.closeup, *views], effort, cap)
-        if self.plan.merge_stack and not offset:
-            return self.merged_stack(pool, call, by[base])
         merged = self.modules(pool, [call], ["dm" if not offset else f"dm{offset // 20 + 1}"])[0]
-        return merged if merged is not None else by[base]
-
-    def merged_stack(self, pool: ThreadPoolExecutor, call: Call, picked: Candidate) -> Candidate:
-        """Stack2: the draft merge in two independent draws; a Sol-high critique of the two merges and one merge of them,
-        shown their code, notes and renders. Falls back to one draw, then to the pick."""
-        twin = Call(CRITIQUE_ID + 15, call.model, call.instructions, list(call.content), call.effort, call.max_output_tokens)
-        a, b = self.modules(pool, [call, twin], ["dm", "dmb"])
-        if a is None or b is None:
-            return a or b or picked
-        pair = {"A": a, "B": b}
-        image = lambda shot: {"type": "input_image", "image_url": data_url(shot), "detail": "high"}
-        content: list[dict[str, Any]] = [{"type": "input_text", "text": "TARGET:"}, self.target, *self.closeup]
-        for label, d in pair.items():
-            content += [{"type": "input_text", "text": f"CANDIDATE {label} FRONT VIEWS:"}, image(d.front),
-                        {"type": "input_text", "text": f"CANDIDATE {label} GRID:"}, image(d.sides)]
-        content.append({"type": "input_text", "text": prompts.CRITIQUE_USER})
-        # Debiased critique: the same critique with the two merges shown in reversed order (B first, relabelled A), request id CRITIQUE_ID + 45
-        rmap = {"A": "B", "B": "A"}
-        rcontent: list[dict[str, Any]] = [{"type": "input_text", "text": "TARGET:"}, self.target, *self.closeup]
-        for rl in ("A", "B"):
-            d = pair[rmap[rl]]
-            rcontent += [{"type": "input_text", "text": f"CANDIDATE {rl} FRONT VIEWS:"}, image(d.front),
-                         {"type": "input_text", "text": f"CANDIDATE {rl} GRID:"}, image(d.sides)]
-        rcontent.append({"type": "input_text", "text": prompts.CRITIQUE_USER})
-        reply, rreply = self.run_stage(pool, [
-            Call(CRITIQUE_ID + 40, SOL, prompts.CRITIQUE_SYSTEM, content, "high", 16384, text=prompts.critique_schema(list(pair))),
-            Call(CRITIQUE_ID + 45, SOL, prompts.CRITIQUE_SYSTEM, rcontent, "high", 16384, text=prompts.critique_schema(["A", "B"]))])
-        try:
-            critique = json.loads(reply.output_text) if reply is not None else None
-            notes = {entry["label"]: entry for entry in critique["candidates"] if entry.get("label") in pair}
-            base = critique["base"] if critique.get("base") in pair else "A"
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return a
-        base = debiased_pick(base, "A", rreply, rmap, notes)
-        other = "B" if base == "A" else "A"
-
-        def block(label: str, role: str) -> str:
-            note = notes.get(label, {})
-            return (f"{role} MODULE (candidate {label})\nStrengths: " + "; ".join(note.get("strengths", [])) + "\nWeaknesses: "
-                    + "; ".join(note.get("weaknesses", [])) + f"\n```javascript\n{pair[label].raw}\n```")
-
-        shown: list[dict[str, Any]] = []
-        for label, role in ((base, "BASE"), (other, "OTHER")):
-            shown += [{"type": "input_text", "text": f"{role} MODULE (candidate {label}) FRONT VIEWS:"}, image(pair[label].front),
-                      {"type": "input_text", "text": f"{role} MODULE (candidate {label}) GRID:"}, image(pair[label].sides)]
-        text = prompts.MERGE_PICK + "\n\n" + block(base, "BASE") + "\n\n" + block(other, "OTHER")
-        final = Call(CRITIQUE_ID + 50, call.model, self.instructions,
-                     [{"type": "input_text", "text": text}, self.target, *self.closeup, *shown], call.effort, call.max_output_tokens)
-        merged = self.modules(pool, [final], ["dms"])[0]
-        return merged if merged is not None else pair[base]
+        return merged if merged is not None else picked
 
     def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
         rest = list(base[index:])
@@ -870,11 +764,11 @@ class Pipeline:
         return found
 
     def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0) -> bool:
-        if len(parent.shots) < 4 or len(child.shots) < 4:
+        if len(parent.shots) < 2 or len(child.shots) < 2:
             return False
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
         asks = ((parent.shots[0], child.shots[0], "slightly left of the front", True),
-                (child.shots[3], parent.shots[3], "the front, from slightly above", False))  # the judge's above view, not right
+                (child.shots[1], parent.shots[1], "slightly right of the front", False))
         calls = [Call(request_id + offset, SOL, prompts.JUDGE_SYSTEM, [
             {"type": "input_text", "text": "Reference image (target object):"}, self.target,
             {"type": "input_text", "text": "3D model 1:"}, image(first),
@@ -891,30 +785,9 @@ class Pipeline:
                 continue
             gaps.append(one - two if parent_first else two - one)
             notes.append((f"from {angle}", parent_first, str(answer.get("issues", ""))))
-        if not gaps:
-            kept = False
-        elif self._gate_photo is None:
-            kept = sum(gaps) / len(gaps) >= -JUDGE_DRAW  # no photo-match available: the plain rule
-        else:
-            lift = self._gate_match(child) - self._gate_match(parent)  # the free pixel photo-match score, no calls
-            kept = sum(gaps) / len(gaps) + GATE_MATCH_W * lift >= -GATE_T
+        kept = bool(gaps) and sum(gaps) / len(gaps) >= -JUDGE_DRAW
         self.gate_notes = gate_notes(notes, kept)
         return kept
-
-    def _gate_match(self, candidate: Candidate) -> float:
-        """Mean pixel photo-match of the candidate's four judge views (0 when unavailable)."""
-        if self._gate_photo is None or len(candidate.shots) < 4:
-            return 0.0
-        if candidate.gate_match is None:
-            tiles = [Image.open(io.BytesIO(b)).convert("RGB") for b in candidate.shots[:4]]
-            w, h = tiles[0].size
-            sheet = Image.new("RGB", (2 * w, 2 * h), "white")
-            for k, t in enumerate(tiles):
-                sheet.paste(t, ((k % 2) * w, (k // 2) * h))
-            buffer = io.BytesIO()
-            sheet.save(buffer, "PNG")
-            candidate.gate_match = photo_match.grid_score(buffer.getvalue(), self._gate_photo)
-        return candidate.gate_match
 
     def fits(self, call: Call) -> bool:
         text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
@@ -1005,7 +878,7 @@ class Pipeline:
         except RenderRejected as rejection:
             return source, rejection.detail_json
         candidate = Candidate(name, source, view_sheet(views), grid, raw, views)
-        candidate.shots = judge_shots(front)  # all four judge views: the gate asks on left and above, the photo-match uses all
+        candidate.shots = judge_shots(front)[:2]
         return candidate
 
     def modules(self, pool: ThreadPoolExecutor, calls: list[Call], names: list[str],
@@ -1173,10 +1046,7 @@ class Pipeline:
                 return fallback_module(self.image)
             self.best_so_far = survivors[0].source
             drafts = survivors
-            if plan.draft_keep == 1 and len(drafts) > 1:
-                survivors = [drafts[0]]  # the critique picks the merge base; the select is only run if the critique fails
-            else:
-                survivors = self.drafts_kept(pool, survivors, plan)
+            survivors = self.drafts_kept(pool, survivors, plan)
             survivors = [self.merged_pick(pool, drafts, survivors[0]), *survivors[1:]]
             for round_index in range(1, plan.merge_rounds):
                 merged = survivors[0]
@@ -1256,7 +1126,7 @@ class Pipeline:
             focus = step.focus[position % len(step.focus)] if step.focus else ""
             for number, (model, effort) in enumerate(step.rewrites):
                 request_id = REWRITE_BASE * (index + 1) + 10 * position + number
-                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge + ("" if self.soft else round_history(self.history))  # round history, off on soft prompts
+                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
                 call = self.rewrite_call(request_id, model, effort, parent, focus, extra, step.patch)
                 if step.fallback and not self.fits(call):
                     call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
@@ -1328,18 +1198,6 @@ def judge_shots(front: bytes) -> list[bytes]:
         image.crop((x, y, x + width // 2, y + height // 2)).save(buffer, "PNG")
         shots.append(buffer.getvalue())
     return shots
-
-
-def round_history(history: list[tuple[int, str, bool]], last: int = 4) -> str:
-    """The last rounds' own explanations and whether the judge kept them, so a rejected change is not repeated."""
-    lines = []
-    for index, notes, kept in history[-last:]:
-        text = " ".join(str(notes or "").split())[:280] or "(no explanation)"
-        lines.append(f"- round {index + 1}: {text} -> {'KEPT by the judge' if kept else 'REJECTED by the judge (the module went back to the version before it)'}")
-    if not lines:
-        return ""
-    return ("\n\nEarlier rounds, most recent last:\n" + "\n".join(lines)
-            + "\nDo not repeat a rejected change the same way; if that part still needs work, change it another way.")
 
 
 def gate_notes(asks: list[tuple[str, bool, str]], kept_child: bool) -> str:
